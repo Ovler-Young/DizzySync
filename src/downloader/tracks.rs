@@ -4,7 +4,9 @@ use crate::metadata::{extract_year_from_date, normalize_date};
 use crate::types::{DiscInfo, Track};
 use anyhow::Result;
 use id3::TagLike;
-use std::path::Path;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 impl Downloader {
@@ -186,7 +188,8 @@ fn cover_path_for_disc(disc_info: &DiscInfo, album_dir: &Path) -> std::path::Pat
 
 impl Downloader {
     /// Write Vorbis Comments (and optional cover art) to every `.flac` file in
-    /// `album_dir`, matching them to `disc_info.tracks` by sort-order index.
+    /// `album_dir`, matching each file to its track in `disc_info.tracks` by
+    /// leading track number, normalized title, and natural filename order.
     /// Files that already carry a valid `DIZZYLAB_ID` tag are skipped when
     /// `skip_existing` is enabled.
     pub(super) fn tag_flac_files(&self, disc_info: &DiscInfo, album_dir: &Path) {
@@ -194,35 +197,30 @@ impl Downloader {
             return;
         }
 
-        let mut flac_files: Vec<_> = match std::fs::read_dir(album_dir) {
+        let flac_files: Vec<PathBuf> = match std::fs::read_dir(album_dir) {
             Ok(entries) => entries
                 .flatten()
-                .filter(|e| {
-                    e.path()
+                .filter(|entry| {
+                    entry
+                        .path()
                         .extension()
-                        .and_then(|x| x.to_str())
-                        .map(|x| x.eq_ignore_ascii_case("flac"))
-                        .unwrap_or(false)
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
                 })
-                .map(|e| e.path())
+                .map(|entry| entry.path())
                 .collect(),
             Err(_) => return,
         };
-        flac_files.sort();
 
         if flac_files.is_empty() {
             return;
         }
 
+        let matched = match_flac_files_to_tracks(&flac_files, &disc_info.tracks);
         let cover_path = cover_path_for_disc(disc_info, album_dir);
         let total_tracks = disc_info.tracks.len() as u32;
 
-        for (idx, file_path) in flac_files.iter().enumerate() {
-            let Some(track) = disc_info.tracks.get(idx) else {
-                break;
-            };
-            let track_num = idx as u32 + 1;
-
+        for (file_path, track, track_num) in &matched {
             if self.config.behavior.skip_existing
                 && file_has_dizzylab_flac_tag(file_path, &disc_info.id)
             {
@@ -233,22 +231,22 @@ impl Downloader {
             // Save mtime before tag write so we can restore it afterwards.
             let saved_mtime = std::fs::metadata(file_path)
                 .ok()
-                .and_then(|m| m.modified().ok());
+                .and_then(|meta| meta.modified().ok());
 
-            if let Err(e) = write_flac_tags(
+            if let Err(err) = write_flac_tags(
                 file_path,
                 disc_info,
                 track,
-                track_num,
+                *track_num,
                 total_tracks,
                 &cover_path,
             ) {
-                warn!("写入FLAC标签失败 {}: {}", file_path.display(), e);
+                warn!("写入FLAC标签失败 {}: {}", file_path.display(), err);
             } else {
                 debug!("已写入FLAC标签: {}", file_path.display());
                 if let Some(ft) = saved_mtime {
-                    if let Err(e) = set_file_times(file_path, ft) {
-                        warn!("还原FLAC时间戳失败 {}: {}", file_path.display(), e);
+                    if let Err(err) = set_file_times(file_path, ft) {
+                        warn!("还原FLAC时间戳失败 {}: {}", file_path.display(), err);
                     }
                 }
             }
@@ -256,10 +254,204 @@ impl Downloader {
 
         info!(
             "FLAC标签写入完成 ({} 个文件) - {}",
-            flac_files.len().min(disc_info.tracks.len()),
+            matched.len(),
             disc_info.title
         );
     }
+}
+
+/// Compare two strings in natural numeric order (`"2"` before `"10"`), comparing
+/// non-digit text ASCII case-insensitively and falling back to raw lexical order
+/// to ensure a strict total order.
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let mut left_rest = left;
+    let mut right_rest = right;
+
+    while !left_rest.is_empty() && !right_rest.is_empty() {
+        let left_is_digit = left_rest.as_bytes()[0].is_ascii_digit();
+        let right_is_digit = right_rest.as_bytes()[0].is_ascii_digit();
+
+        if left_is_digit && right_is_digit {
+            let left_end = left_rest
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(left_rest.len());
+            let right_end = right_rest
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(right_rest.len());
+
+            let left_num = left_rest[..left_end].trim_start_matches('0');
+            let right_num = right_rest[..right_end].trim_start_matches('0');
+
+            match left_num
+                .len()
+                .cmp(&right_num.len())
+                .then_with(|| left_num.cmp(right_num))
+            {
+                Ordering::Equal => {
+                    left_rest = &left_rest[left_end..];
+                    right_rest = &right_rest[right_end..];
+                }
+                non_eq => return non_eq,
+            }
+        } else {
+            let Some(left_ch) = left_rest.chars().next() else {
+                break;
+            };
+            let Some(right_ch) = right_rest.chars().next() else {
+                break;
+            };
+            match left_ch
+                .to_ascii_lowercase()
+                .cmp(&right_ch.to_ascii_lowercase())
+            {
+                Ordering::Equal => {
+                    left_rest = &left_rest[left_ch.len_utf8()..];
+                    right_rest = &right_rest[right_ch.len_utf8()..];
+                }
+                non_eq => return non_eq,
+            }
+        }
+    }
+
+    left_rest
+        .len()
+        .cmp(&right_rest.len())
+        .then_with(|| left.cmp(right))
+}
+
+fn natural_cmp_paths(left: &Path, right: &Path) -> Ordering {
+    let left_name = left
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let right_name = right
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    natural_cmp(left_name, right_name).then_with(|| left.cmp(right))
+}
+
+/// Extract a leading 1-based track number in `1..=max_track` from a filename stem.
+/// Accepts stems like `"1 脉"`, `"10.foo"`, `"02 - bar"`, `"03_baz"`, or `"6 "`/`"06"`.
+fn parse_leading_track_number(path: &Path, max_track: usize) -> Option<usize> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    let digit_end = stem
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(stem.len());
+    if digit_end == 0 {
+        return None;
+    }
+    if digit_end < stem.len() {
+        let next = stem[digit_end..].chars().next()?;
+        if !(next.is_whitespace() || matches!(next, '.' | '-' | '_' | ')')) {
+            return None;
+        }
+    }
+    let num = stem[..digit_end].parse::<usize>().ok()?;
+    (1..=max_track).contains(&num).then_some(num)
+}
+
+fn normalize_match_title(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Match local `.flac` files to `tracks` without falling prey to ASCII
+/// lexicographical sorting (`"10"` before `"2"`):
+///   1. Unique leading track-number prefix in `1..=tracks.len()`.
+///   2. Unique exact normalized title match for remaining unmatched files/tracks.
+///   3. Natural-filename-order positional fallback for any remaining files/tracks.
+fn match_flac_files_to_tracks<'a>(
+    flac_files: &'a [PathBuf],
+    tracks: &'a [Track],
+) -> Vec<(&'a PathBuf, &'a Track, u32)> {
+    if flac_files.is_empty() || tracks.is_empty() {
+        return Vec::new();
+    }
+
+    let mut ordered: Vec<&'a PathBuf> = flac_files.iter().collect();
+    ordered.sort_by(|left, right| natural_cmp_paths(left, right));
+
+    let mut file_matched = vec![false; ordered.len()];
+    let mut track_matched = vec![false; tracks.len()];
+    let mut pairs: Vec<(&'a PathBuf, &'a Track, u32)> = Vec::new();
+
+    // Pass 1: unique leading track-number prefix.
+    let parsed_nums: Vec<Option<usize>> = ordered
+        .iter()
+        .map(|path| parse_leading_track_number(path, tracks.len()))
+        .collect();
+    let mut num_counts: HashMap<usize, usize> = HashMap::new();
+    for num in parsed_nums.iter().flatten() {
+        *num_counts.entry(*num).or_insert(0) += 1;
+    }
+    for (file_idx, num_opt) in parsed_nums.iter().enumerate() {
+        let Some(num) = *num_opt else {
+            continue;
+        };
+        if num_counts.get(&num) != Some(&1) {
+            continue;
+        }
+        let track_idx = num - 1;
+        file_matched[file_idx] = true;
+        track_matched[track_idx] = true;
+        pairs.push((ordered[file_idx], &tracks[track_idx], num as u32));
+    }
+
+    // Pass 2: unique exact normalized title match among remaining files & tracks.
+    let mut track_by_title: HashMap<String, Option<usize>> = HashMap::new();
+    for (track_idx, track) in tracks.iter().enumerate() {
+        if track_matched[track_idx] {
+            continue;
+        }
+        let key = normalize_match_title(&track.title);
+        if key.is_empty() {
+            continue;
+        }
+        track_by_title
+            .entry(key)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(track_idx));
+    }
+    for (file_idx, path) in ordered.iter().enumerate() {
+        if file_matched[file_idx] {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let key = normalize_match_title(stem);
+        let Some(Some(track_idx)) = track_by_title.get(&key).copied() else {
+            continue;
+        };
+        if track_matched[track_idx] {
+            continue;
+        }
+        file_matched[file_idx] = true;
+        track_matched[track_idx] = true;
+        pairs.push((path, &tracks[track_idx], (track_idx + 1) as u32));
+    }
+
+    // Pass 3: natural-sorted positional fallback for any remaining unmatched items.
+    let remaining_files = ordered
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !file_matched[*idx])
+        .map(|(_, path)| *path);
+    let remaining_tracks = tracks
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !track_matched[*idx]);
+    for (path, (track_idx, track)) in remaining_files.zip(remaining_tracks) {
+        pairs.push((path, track, (track_idx + 1) as u32));
+    }
+
+    pairs.sort_by_key(|(_, _, track_num)| *track_num);
+    pairs
 }
 
 fn file_has_dizzylab_flac_tag(file_path: &Path, disc_id: &str) -> bool {
@@ -411,4 +603,137 @@ fn write_mp3_tags(
 
     tag.write_to_path(file_path, id3::Version::Id3v24)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_track(id: &str, title: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            discid: String::new(),
+            title: title.to_string(),
+            album: None,
+            authers: String::new(),
+            label: String::new(),
+            url: String::new(),
+            coverurl: String::new(),
+            duration: None,
+            local: None,
+        }
+    }
+
+    #[test]
+    fn natural_cmp_orders_unpadded_numbers_numerically() {
+        let mut names = vec![
+            "1 脉.flac",
+            "10 指着时间.flac",
+            "11 21.flac",
+            "12 Human Vapor Deposition.flac",
+            "2 窥见碗中砂。.flac",
+            "9 Poland, 1944.flac",
+        ];
+        names.sort_by(|left, right| natural_cmp(left, right));
+        assert_eq!(
+            names,
+            vec![
+                "1 脉.flac",
+                "2 窥见碗中砂。.flac",
+                "9 Poland, 1944.flac",
+                "10 指着时间.flac",
+                "11 21.flac",
+                "12 Human Vapor Deposition.flac",
+            ]
+        );
+    }
+
+    #[test]
+    fn match_flac_files_handles_ten_plus_unpadded_tracks() {
+        let titles = [
+            "脉",
+            "窥见碗中砂。",
+            "饵",
+            "野兽",
+            "Windshifter",
+            "再见，",
+            "在暴雨凝滞前死去",
+            "告别",
+            "Poland, 1944",
+            "指着时间",
+            "21",
+            "Human Vapor Deposition",
+        ];
+        let tracks: Vec<Track> = titles
+            .iter()
+            .enumerate()
+            .map(|(idx, title)| make_track(&(idx + 1).to_string(), title))
+            .collect();
+        // Deliberately feed in ASCII lexicographical order (1, 10, 11, 12, 2..9).
+        let mut files: Vec<PathBuf> = titles
+            .iter()
+            .enumerate()
+            .map(|(idx, title)| PathBuf::from(format!("/album/{} {}.flac", idx + 1, title)))
+            .collect();
+        files.sort();
+
+        let matched = match_flac_files_to_tracks(&files, &tracks);
+        assert_eq!(matched.len(), 12);
+        for (idx, (path, track, track_num)) in matched.iter().enumerate() {
+            assert_eq!(*track_num, (idx + 1) as u32);
+            assert_eq!(track.title, titles[idx]);
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(format!("{} {}.flac", idx + 1, titles[idx]).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn match_flac_files_preserves_alignment_when_track_missing_or_empty_title() {
+        let tracks = vec![
+            make_track("1", "First"),
+            make_track("2", "Second"),
+            make_track("3", ""),
+            make_track("4", "Fourth"),
+        ];
+        // Track 2 is missing; track 3 has an empty title ("3 .flac").
+        let files = vec![
+            PathBuf::from("/album/4 Fourth.flac"),
+            PathBuf::from("/album/1 First.flac"),
+            PathBuf::from("/album/3 .flac"),
+        ];
+
+        let matched = match_flac_files_to_tracks(&files, &tracks);
+        assert_eq!(matched.len(), 3);
+        assert_eq!(matched[0].2, 1);
+        assert_eq!(matched[0].1.title, "First");
+        assert_eq!(matched[1].2, 3);
+        assert_eq!(matched[1].1.title, "");
+        assert_eq!(matched[2].2, 4);
+        assert_eq!(matched[2].1.title, "Fourth");
+    }
+
+    #[test]
+    fn match_flac_files_falls_back_to_title_and_natural_order_without_prefixes() {
+        let tracks = vec![
+            make_track("1", "Alpha"),
+            make_track("2", "Beta"),
+            make_track("3", "Gamma"),
+        ];
+        let files = vec![
+            PathBuf::from("/album/Gamma.flac"),
+            PathBuf::from("/album/Alpha.flac"),
+            PathBuf::from("/album/UnrelatedName.flac"),
+        ];
+
+        let matched = match_flac_files_to_tracks(&files, &tracks);
+        assert_eq!(matched.len(), 3);
+        assert_eq!(matched[0].0, &PathBuf::from("/album/Alpha.flac"));
+        assert_eq!(matched[0].2, 1);
+        assert_eq!(matched[1].0, &PathBuf::from("/album/UnrelatedName.flac"));
+        assert_eq!(matched[1].2, 2);
+        assert_eq!(matched[2].0, &PathBuf::from("/album/Gamma.flac"));
+        assert_eq!(matched[2].2, 3);
+    }
 }
